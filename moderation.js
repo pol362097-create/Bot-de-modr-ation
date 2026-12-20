@@ -432,7 +432,37 @@ commands.case = async ({ message, args }) => {
   await message.channel.send({ embeds: [caseEmbed(c, user)], allowedMentions: { parse: [] } });
 };
 
-/* ───────────────────────────── ENTRÉE ───────────────────────────── */
+commands.help = async ({ message }) => {
+  const p = getPrefix();
+  const embed = new EmbedBuilder()
+    .setColor(0x5865f2)
+    .setTitle('🛡️ Moderation Commands')
+    .setDescription('Only configured staff roles can use these commands.')
+    .addFields(
+      {
+        name: `${LEVEL_NAMES[1]}+`,
+        value: [
+          `\`${p}warn @user [reason]\``, `\`${p}warnings @user\``,
+          `\`${p}mute @user [10m|2h|1d] [reason]\``, `\`${p}unmute @user\``,
+          `\`${p}history @user\``, `\`${p}case caseID\``,
+        ].join('\n'),
+      },
+      {
+        name: `${LEVEL_NAMES[2]}+`,
+        value: [
+          `\`${p}kick @user [reason]\``, `\`${p}clear amount\``, `\`${p}purge @user amount\``,
+          `\`${p}lock\` \`${p}unlock\``, `\`${p}slowmode seconds\``, `\`${p}nick @user new name\``,
+        ].join('\n'),
+      },
+      {
+        name: `${LEVEL_NAMES[3]}+`,
+        value: [`\`${p}ban @user [reason]\``, `\`${p}unban userID [reason]\``].join('\n'),
+      },
+    );
+  await message.channel.send({ embeds: [embed] });
+};
+
+/* ───────────────────────────── ENTRY ───────────────────────────── */
 
 /**
  * Call at the start of your messageCreate event.
@@ -447,6 +477,11 @@ async function handleModeration(message) {
   const name = (args.shift() || '').toLowerCase();
   const run = commands[name];
   if (!run) return false; // not a moderation command → your other commands take over
+
+  if (name === 'help') {
+    await run({ message, args, level: 0 });
+    return true;
+  }
 
   const member = message.member ?? (await message.guild.members.fetch(message.author.id).catch(() => null));
   const level = getLevel(member);
