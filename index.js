@@ -1,412 +1,473 @@
-const {
-  Client,
-  GatewayIntentBits,
-  PermissionsBitField,
-  ChannelType,
-} = require("discord.js");
-const fs = require("node:fs");
-const path = require("node:path");
+'use strict';
+/**
+ * moderation.js — Commandes de modération pour discord.js v14
+ *
+ * Commandes :
+ *   ?warn @user [raison]            ?warnings @user
+ *   ?kick @user [raison]            ?ban @user [raison]
+ *   ?mute @user [10m|2h|1d] [raison] ?unmute @user
+ *   ?unban userID [raison]          ?clear amount
+ *   ?purge @user amount             ?lock / ?unlock
+ *   ?slowmode secondes              ?nick @user nouveau pseudo
+ *   ?history @user                  ?case caseID
+ *
+ * Variables d'environnement utilisées :
+ *   PREFIX, LOG_CHANNEL_ID, TRIAL_MODERATOR_ROLE_ID, MODERATOR_ROLE_ID,
+ *   SENIOR_MODERATOR_ROLE_ID, SUPERVISOR_ROLE_ID, OWNER_ROLE_ID
+ *   (optionnel) DATA_DIR : dossier où stocker moderation-data.json
+ */
 
-const client = new Client({
-  intents: [
-    GatewayIntentBits.Guilds,
-    GatewayIntentBits.GuildMembers,
-    GatewayIntentBits.GuildMessages,
-    GatewayIntentBits.MessageContent,
-  ],
-});
+const fs = require('fs');
+const path = require('path');
+const { EmbedBuilder } = require('discord.js');
 
-const PREFIX = process.env.PREFIX || "?";
-const TOKEN = process.env.DISCORD_TOKEN;
-const LOG_CHANNEL_ID = process.env.LOG_CHANNEL_ID || "";
+/* ───────────────────────────── CONFIG ───────────────────────────── */
 
-const ROLE_IDS = {
-  trialModerator: process.env.TRIAL_MODERATOR_ROLE_ID || "",
-  moderator: process.env.MODERATOR_ROLE_ID || "",
-  seniorModerator: process.env.SENIOR_MODERATOR_ROLE_ID || "",
-  supervisor: process.env.SUPERVISOR_ROLE_ID || "",
-  owner: process.env.OWNER_ROLE_ID || "",
+const DEFAULT_REASON = 'Aucune raison fournie';
+const DEFAULT_MUTE_MS = 60 * 60 * 1000; // durée par défaut si aucune n'est donnée : 1h
+const MAX_MUTE_MS = 28 * 24 * 60 * 60 * 1000; // limite Discord : 28 jours
+const DATA_FILE = path.join(process.env.DATA_DIR || __dirname, 'moderation-data.json');
+
+// Niveau de chaque rôle staff (plus le chiffre est haut, plus le rôle est puissant)
+const LEVEL_NAMES = { 1: 'Trial Moderator', 2: 'Moderator', 3: 'Senior Moderator', 4: 'Supervisor', 5: 'Owner' };
+
+// Niveau minimum requis par commande — modifie-le comme tu veux
+const MIN_LEVEL = {
+  warn: 1, warnings: 1, history: 1, case: 1, mute: 1, unmute: 1,
+  kick: 2, clear: 2, purge: 2, lock: 2, unlock: 2, slowmode: 2, nick: 2,
+  ban: 3, unban: 3,
 };
 
-const DATA_DIR = process.env.DATA_DIR || "./data";
-const DATA_FILE = path.join(DATA_DIR, "moderation-data.json");
-const DAY_MS = 24 * 60 * 60 * 1000;
+const getPrefix = () => process.env.PREFIX || '?';
 
-// Limits are rolling 24-hour limits. Trial Moderators intentionally have no commands.
-const LIMITS = {
-  moderator: {
-    warn: 10, kick: 3, mute: 5, unmute: 10, unban: 5,
-    clear: 10, lock: 5, unlock: 5, slowmode: 10, nick: 5, purge: 5,
-  },
-  seniorModerator: {
-    warn: 20, kick: 8, mute: 10, unmute: 20, unban: 10,
-    ban: 8, clear: 20, lock: 10, unlock: 10, slowmode: 20, nick: 10, purge: 10,
-  },
-  supervisor: {
-    warn: 40, kick: 20, mute: 25, unmute: 40, unban: 25,
-    ban: 20, clear: 40, lock: 25, unlock: 25, slowmode: 40, nick: 25, purge: 25,
-  },
-  owner: null, // Unlimited
-};
+function roleLevels() {
+  return [
+    [process.env.TRIAL_MODERATOR_ROLE_ID, 1],
+    [process.env.MODERATOR_ROLE_ID, 2],
+    [process.env.SENIOR_MODERATOR_ROLE_ID, 3],
+    [process.env.SUPERVISOR_ROLE_ID, 4],
+    [process.env.OWNER_ROLE_ID, 5],
+  ]
+    .map(([id, lvl]) => [(id || '').trim(), lvl])
+    .filter(([id]) => id);
+}
 
-let store = { actions: [], cases: [], warnings: {} };
+function getLevel(member) {
+  if (!member) return 0;
+  if (member.guild.ownerId === member.id) return 99; // le propriétaire du serveur passe toujours
+  let level = 0;
+  for (const [id, lvl] of roleLevels()) {
+    if (member.roles.cache.has(id) && lvl > level) level = lvl;
+  }
+  return level;
+}
 
-function loadStore() {
+/* ───────────────────────────── STOCKAGE ───────────────────────────── */
+
+let db = { lastCase: 0, cases: [] };
+try {
+  db = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+} catch {
+  /* premier lancement : fichier créé à la première sanction */
+}
+
+function saveDb() {
   try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    if (fs.existsSync(DATA_FILE)) {
-      store = { ...store, ...JSON.parse(fs.readFileSync(DATA_FILE, "utf8")) };
+    const tmp = DATA_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(db));
+    fs.renameSync(tmp, DATA_FILE);
+  } catch (e) {
+    console.error('[moderation] Sauvegarde impossible :', e.message);
+  }
+}
+
+function addCase({ guildId, type, userId, modId, reason, durationMs = null }) {
+  const c = { id: ++db.lastCase, guildId, type, userId, modId, reason, durationMs, createdAt: Date.now() };
+  db.cases.push(c);
+  saveDb();
+  return c;
+}
+
+/* ───────────────────────────── OUTILS ───────────────────────────── */
+
+const TYPES = {
+  warn: { label: 'Avertissement', emoji: '⚠️', color: 0xfee75c },
+  mute: { label: 'Mute', emoji: '🔇', color: 0xe67e22 },
+  unmute: { label: 'Unmute', emoji: '🔊', color: 0x57f287 },
+  kick: { label: 'Kick', emoji: '👢', color: 0xed4245 },
+  ban: { label: 'Ban', emoji: '🔨', color: 0xed4245 },
+  unban: { label: 'Unban', emoji: '♻️', color: 0x57f287 },
+};
+
+const say = (message, content) => message.channel.send({ content, allowedMentions: { parse: [] } });
+const err = (message, text) => say(message, `❌ ${text}`);
+const usage = (message, text) => err(message, `Usage : \`${getPrefix()}${text}\``);
+const ts = (ms, style = 'f') => `<t:${Math.floor(ms / 1000)}:${style}>`;
+
+function parseDuration(str) {
+  const m = /^(\d+)\s*(s|m|h|d)$/i.exec(str || '');
+  if (!m) return null;
+  const mult = { s: 1e3, m: 6e4, h: 36e5, d: 864e5 }[m[2].toLowerCase()];
+  return parseInt(m[1], 10) * mult;
+}
+
+function formatDuration(ms) {
+  const d = Math.floor(ms / 864e5);
+  const h = Math.floor((ms % 864e5) / 36e5);
+  const m = Math.floor((ms % 36e5) / 6e4);
+  const s = Math.floor((ms % 6e4) / 1e3);
+  return [d && `${d}j`, h && `${h}h`, m && `${m}min`, s && `${s}s`].filter(Boolean).join(' ') || '0s';
+}
+
+const getReason = (parts) => parts.join(' ').trim().slice(0, 512) || DEFAULT_REASON;
+const auditReason = (message, reason) => `${message.author.username} : ${reason}`.slice(0, 512);
+
+async function resolveUser(message, token) {
+  if (!token) return null;
+  const id = token.replace(/[<@!>]/g, '');
+  if (!/^\d{17,20}$/.test(id)) return null;
+  return message.client.users.fetch(id).catch(() => null);
+}
+
+/**
+ * Récupère la cible d'une commande et vérifie la hiérarchie.
+ * Renvoie { user, member } ou null (après avoir répondu avec l'erreur).
+ */
+async function getTarget({ message, level }, token, { needMember = true, hierarchy = true } = {}) {
+  const user = await resolveUser(message, token);
+  if (!user) {
+    await err(message, 'Utilisateur introuvable. Mentionne-le ou donne son ID.');
+    return null;
+  }
+  if (hierarchy) {
+    if (user.id === message.author.id) {
+      await err(message, 'Tu ne peux pas te cibler toi-même.');
+      return null;
     }
-  } catch (error) {
-    console.error("Could not load moderation data:", error);
+    if (user.id === message.client.user.id) {
+      await err(message, 'Tu ne peux pas me cibler avec cette commande.');
+      return null;
+    }
+  }
+  const member = await message.guild.members.fetch(user.id).catch(() => null);
+  if (member && hierarchy && getLevel(member) >= level) {
+    await err(message, 'Tu ne peux pas sanctionner ce membre (rôle staff égal ou supérieur au tien).');
+    return null;
+  }
+  if (!member && needMember) {
+    await err(message, "Ce membre n'est pas sur le serveur.");
+    return null;
+  }
+  return { user, member };
+}
+
+function caseEmbed(c, user = null) {
+  const t = TYPES[c.type];
+  const embed = new EmbedBuilder()
+    .setColor(t.color)
+    .setTitle(`${t.emoji} ${t.label} — Case #${c.id}`)
+    .addFields(
+      { name: 'Membre', value: `<@${c.userId}>${user ? ` (${user.username})` : ''}\n\`${c.userId}\``, inline: true },
+      { name: 'Modérateur', value: `<@${c.modId}>`, inline: true },
+    )
+    .setTimestamp(c.createdAt);
+  if (c.durationMs) embed.addFields({ name: 'Durée', value: formatDuration(c.durationMs), inline: true });
+  embed.addFields({ name: 'Raison', value: c.reason.slice(0, 1024) });
+  return embed;
+}
+
+async function sendLog(guild, payload) {
+  const id = (process.env.LOG_CHANNEL_ID || '').trim();
+  if (!id) return;
+  const channel = await guild.channels.fetch(id).catch(() => null);
+  if (channel && channel.isTextBased()) {
+    await channel.send({ ...payload, allowedMentions: { parse: [] } }).catch(() => {});
   }
 }
 
-function saveStore() {
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(DATA_FILE, JSON.stringify(store, null, 2));
-  } catch (error) {
-    console.error("Could not save moderation data:", error);
-  }
+function logAction(message, title, description) {
+  const embed = new EmbedBuilder()
+    .setColor(0x5865f2)
+    .setTitle(title)
+    .setDescription(description)
+    .addFields({ name: 'Modérateur', value: `<@${message.author.id}>`, inline: true })
+    .setTimestamp();
+  return sendLog(message.guild, { embeds: [embed] });
 }
 
-function getStaffRole(member) {
-  if (ROLE_IDS.owner && member.roles.cache.has(ROLE_IDS.owner)) return "owner";
-  if (ROLE_IDS.supervisor && member.roles.cache.has(ROLE_IDS.supervisor)) return "supervisor";
-  if (ROLE_IDS.seniorModerator && member.roles.cache.has(ROLE_IDS.seniorModerator)) return "seniorModerator";
-  if (ROLE_IDS.moderator && member.roles.cache.has(ROLE_IDS.moderator)) return "moderator";
-  if (ROLE_IDS.trialModerator && member.roles.cache.has(ROLE_IDS.trialModerator)) return "trialModerator";
-  return null;
+async function dmUser(user, guild, type, reason, durationMs = null) {
+  const t = TYPES[type];
+  const embed = new EmbedBuilder()
+    .setColor(t.color)
+    .setTitle(`${t.emoji} ${t.label} — ${guild.name}`)
+    .addFields({ name: 'Raison', value: reason.slice(0, 1024) })
+    .setTimestamp();
+  if (durationMs) embed.addFields({ name: 'Durée', value: formatDuration(durationMs) });
+  await user.send({ embeds: [embed] }).catch(() => {}); // DM fermés : on ignore
 }
 
-function hasRoleConfigured(role) {
-  return Boolean(ROLE_IDS[role]);
-}
-
-function getLimit(role, command) {
-  if (role === "owner") return Infinity;
-  return LIMITS[role]?.[command] ?? 0;
-}
-
-function checkAndRecordLimit(message, role, command) {
-  const limit = getLimit(role, command);
-  if (limit === Infinity) return { allowed: true };
-
-  const now = Date.now();
-  store.actions = store.actions.filter(
-    item => now - item.timestamp < DAY_MS
-  );
-
-  const used = store.actions.filter(
-    item => item.guildId === message.guild.id &&
-      item.userId === message.author.id &&
-      item.command === command
-  ).length;
-
-  if (used >= limit) {
-    const oldest = store.actions
-      .filter(item => item.guildId === message.guild.id &&
-        item.userId === message.author.id &&
-        item.command === command)
-      .sort((a, b) => a.timestamp - b.timestamp)[0];
-
-    const resetAt = oldest ? oldest.timestamp + DAY_MS : now + DAY_MS;
-    return { allowed: false, remaining: Math.max(0, resetAt - now), limit };
-  }
-
-  store.actions.push({
+/** Enregistre la case, répond dans le salon et envoie dans le salon de logs. */
+async function sanction(message, { type, user, reason, durationMs = null }) {
+  const c = addCase({
     guildId: message.guild.id,
-    userId: message.author.id,
-    command,
-    timestamp: now,
-  });
-  saveStore();
-  return { allowed: true, used: used + 1, limit };
-}
-
-function parseDuration(input) {
-  const match = /^(\d+)(m|h|d)$/i.exec(input || "");
-  if (!match) return null;
-  const amount = Number(match[1]);
-  const unit = match[2].toLowerCase();
-  const ms = amount * (unit === "m" ? 60000 : unit === "h" ? 3600000 : 86400000);
-  if (ms < 60000 || ms > 28 * DAY_MS) return null;
-  return ms;
-}
-
-function formatRemaining(ms) {
-  const hours = Math.ceil(ms / 3600000);
-  return `${hours} hour(s)`;
-}
-
-async function sendLog(guild, title, details) {
-  if (!LOG_CHANNEL_ID) return;
-  const channel = await guild.channels.fetch(LOG_CHANNEL_ID).catch(() => null);
-  if (!channel || !channel.isTextBased()) return;
-  await channel.send({
-    content: `**${title}**\n${details}`,
-    allowedMentions: { parse: [] },
-  }).catch(console.error);
-}
-
-function createCase(guildId, type, moderator, target, reason, extra = "") {
-  const entry = {
-    id: store.cases.length ? store.cases[store.cases.length - 1].id + 1 : 1,
-    guildId,
     type,
-    moderatorId: moderator.id,
-    targetId: target.id || String(target),
+    userId: user.id,
+    modId: message.author.id,
     reason,
-    extra,
-    timestamp: Date.now(),
-  };
-  store.cases.push(entry);
-  if (type === "WARN") {
-    const key = `${guildId}:${entry.targetId}`;
-    store.warnings[key] ||= [];
-    store.warnings[key].push(entry);
+    durationMs,
+  });
+  const embed = caseEmbed(c, user);
+  await message.channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
+  await sendLog(message.guild, { embeds: [embed] });
+  return c;
+}
+
+function casesOf(guildId, userId) {
+  return db.cases.filter((c) => c.guildId === guildId && c.userId === userId);
+}
+
+function lines(cases) {
+  return cases
+    .map((c) => `**#${c.id}** ${TYPES[c.type].emoji} ${TYPES[c.type].label} — ${ts(c.createdAt, 'd')} — ${c.reason.slice(0, 80)}`)
+    .join('\n');
+}
+
+/* ───────────────────────────── COMMANDES ───────────────────────────── */
+
+const commands = {};
+
+commands.warn = async (ctx) => {
+  const { message, args } = ctx;
+  if (!args[0]) return usage(message, 'warn @user [raison]');
+  const t = await getTarget(ctx, args[0]);
+  if (!t) return;
+  const reason = getReason(args.slice(1));
+  await dmUser(t.user, message.guild, 'warn', reason);
+  await sanction(message, { type: 'warn', user: t.user, reason });
+};
+
+commands.warnings = async (ctx) => {
+  const { message, args } = ctx;
+  if (!args[0]) return usage(message, 'warnings @user');
+  const user = await resolveUser(message, args[0]);
+  if (!user) return err(message, 'Utilisateur introuvable.');
+  const warns = casesOf(message.guild.id, user.id).filter((c) => c.type === 'warn');
+  const embed = new EmbedBuilder()
+    .setColor(TYPES.warn.color)
+    .setTitle(`⚠️ Avertissements de ${user.username} (${warns.length})`)
+    .setDescription(warns.length ? lines(warns.slice(-15).reverse()) : 'Aucun avertissement.');
+  await message.channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
+};
+
+commands.kick = async (ctx) => {
+  const { message, args } = ctx;
+  if (!args[0]) return usage(message, 'kick @user [raison]');
+  const t = await getTarget(ctx, args[0]);
+  if (!t) return;
+  if (!t.member.kickable) return err(message, "Je ne peux pas expulser ce membre (mon rôle est trop bas ou il est admin).");
+  const reason = getReason(args.slice(1));
+  await dmUser(t.user, message.guild, 'kick', reason);
+  await t.member.kick(auditReason(message, reason));
+  await sanction(message, { type: 'kick', user: t.user, reason });
+};
+
+commands.ban = async (ctx) => {
+  const { message, args } = ctx;
+  if (!args[0]) return usage(message, 'ban @user [raison]');
+  const t = await getTarget(ctx, args[0], { needMember: false });
+  if (!t) return;
+  if (t.member && !t.member.bannable) return err(message, "Je ne peux pas bannir ce membre (mon rôle est trop bas ou il est admin).");
+  const reason = getReason(args.slice(1));
+  if (t.member) await dmUser(t.user, message.guild, 'ban', reason);
+  await message.guild.members.ban(t.user.id, { reason: auditReason(message, reason) });
+  await sanction(message, { type: 'ban', user: t.user, reason });
+};
+
+commands.mute = async (ctx) => {
+  const { message, args } = ctx;
+  if (!args[0]) return usage(message, 'mute @user [10m|2h|1d] [raison]');
+  const t = await getTarget(ctx, args[0]);
+  if (!t) return;
+
+  let durationMs = parseDuration(args[1]);
+  let reasonParts;
+  if (durationMs !== null) {
+    reasonParts = args.slice(2);
+  } else {
+    durationMs = DEFAULT_MUTE_MS;
+    reasonParts = args.slice(1);
   }
-  saveStore();
-  return entry;
-}
+  if (durationMs <= 0) return err(message, 'La durée doit être supérieure à 0.');
+  if (durationMs > MAX_MUTE_MS) return err(message, 'Durée maximale : 28 jours (limite Discord).');
+  if (!t.member.moderatable) return err(message, "Je ne peux pas mute ce membre (mon rôle est trop bas ou il est admin).");
 
-function getTarget(message, args) {
-  const id = args[0]?.replace(/[<@!>]/g, "");
-  if (!id) return null;
-  return message.guild.members.fetch(id).catch(() => null);
-}
+  const reason = getReason(reasonParts);
+  await dmUser(t.user, message.guild, 'mute', reason, durationMs);
+  await t.member.timeout(durationMs, auditReason(message, reason));
+  await sanction(message, { type: 'mute', user: t.user, reason, durationMs });
+};
 
-function canModerate(message, target) {
-  if (target.id === message.author.id) return false;
-  if (target.id === message.guild.ownerId) return false;
-  if (message.author.id !== message.guild.ownerId &&
-      target.roles.highest.position >= message.member.roles.highest.position) return false;
+commands.unmute = async (ctx) => {
+  const { message, args } = ctx;
+  if (!args[0]) return usage(message, 'unmute @user');
+  const t = await getTarget(ctx, args[0]);
+  if (!t) return;
+  if (!t.member.isCommunicationDisabled()) return err(message, "Ce membre n'est pas mute.");
+  const reason = getReason(args.slice(1));
+  await t.member.timeout(null, auditReason(message, reason));
+  await sanction(message, { type: 'unmute', user: t.user, reason });
+};
+
+commands.unban = async (ctx) => {
+  const { message, args } = ctx;
+  const id = (args[0] || '').replace(/\D/g, '');
+  if (!/^\d{17,20}$/.test(id)) return usage(message, 'unban userID [raison]');
+  const ban = await message.guild.bans.fetch(id).catch(() => null);
+  if (!ban) return err(message, "Cet ID n'est pas banni.");
+  const reason = getReason(args.slice(1));
+  await message.guild.members.unban(id, auditReason(message, reason));
+  await sanction(message, { type: 'unban', user: ban.user, reason });
+};
+
+commands.clear = async (ctx) => {
+  const { message, args } = ctx;
+  const amount = parseInt(args[0], 10);
+  if (!Number.isInteger(amount) || amount < 1 || amount > 100) return usage(message, 'clear amount (1-100)');
+  await message.delete().catch(() => {});
+  const deleted = await message.channel.bulkDelete(amount, true); // true = ignore les messages > 14 jours
+  const info = await say(message, `🧹 ${deleted.size} message(s) supprimé(s).`);
+  setTimeout(() => info.delete().catch(() => {}), 5000);
+  await logAction(message, '🧹 Clear', `${deleted.size} message(s) supprimé(s) dans <#${message.channel.id}>.`);
+};
+
+commands.purge = async (ctx) => {
+  const { message, args } = ctx;
+  if (!args[0] || !args[1]) return usage(message, 'purge @user amount');
+  const amount = parseInt(args[1], 10);
+  if (!Number.isInteger(amount) || amount < 1 || amount > 100) return usage(message, 'purge @user amount (1-100)');
+  const t = await getTarget(ctx, args[0], { needMember: false, hierarchy: false });
+  if (!t) return;
+
+  await message.delete().catch(() => {});
+  // On parcourt jusqu'à 500 messages récents à la recherche de ceux de l'utilisateur
+  const found = [];
+  let before;
+  for (let i = 0; i < 5 && found.length < amount; i++) {
+    const batch = await message.channel.messages.fetch({ limit: 100, before });
+    if (!batch.size) break;
+    before = batch.last().id;
+    found.push(...batch.filter((m) => m.author.id === t.user.id).values());
+  }
+  const deleted = await message.channel.bulkDelete(found.slice(0, amount), true);
+  const info = await say(message, `🧹 ${deleted.size} message(s) de **${t.user.username}** supprimé(s).`);
+  setTimeout(() => info.delete().catch(() => {}), 5000);
+  await logAction(message, '🧹 Purge', `${deleted.size} message(s) de <@${t.user.id}> supprimé(s) dans <#${message.channel.id}>.`);
+};
+
+commands.lock = async ({ message }) => {
+  const ch = message.channel;
+  if (!ch.permissionOverwrites) return err(message, 'Impossible de verrouiller ce type de salon.');
+  await ch.permissionOverwrites.edit(message.guild.roles.everyone, { SendMessages: false }, { reason: auditReason(message, 'lock') });
+  await say(message, '🔒 Salon verrouillé.');
+  await logAction(message, '🔒 Lock', `<#${ch.id}> a été verrouillé.`);
+};
+
+commands.unlock = async ({ message }) => {
+  const ch = message.channel;
+  if (!ch.permissionOverwrites) return err(message, 'Impossible de déverrouiller ce type de salon.');
+  await ch.permissionOverwrites.edit(message.guild.roles.everyone, { SendMessages: null }, { reason: auditReason(message, 'unlock') });
+  await say(message, '🔓 Salon déverrouillé.');
+  await logAction(message, '🔓 Unlock', `<#${ch.id}> a été déverrouillé.`);
+};
+
+commands.slowmode = async ({ message, args }) => {
+  const seconds = parseInt(args[0], 10);
+  if (!Number.isInteger(seconds) || seconds < 0 || seconds > 21600) {
+    return usage(message, 'slowmode secondes (0 = désactiver, max 21600)');
+  }
+  await message.channel.setRateLimitPerUser(seconds, auditReason(message, 'slowmode'));
+  await say(message, seconds === 0 ? '⏱️ Slowmode désactivé.' : `⏱️ Slowmode réglé sur **${seconds}s**.`);
+  await logAction(message, '⏱️ Slowmode', `<#${message.channel.id}> : ${seconds === 0 ? 'désactivé' : `${seconds}s`}.`);
+};
+
+commands.nick = async (ctx) => {
+  const { message, args } = ctx;
+  if (!args[0]) return usage(message, 'nick @user nouveau pseudo');
+  const t = await getTarget(ctx, args[0]);
+  if (!t) return;
+  const newNick = args.slice(1).join(' ').trim();
+  if (!newNick) return usage(message, 'nick @user nouveau pseudo (ou "reset")');
+  if (newNick.length > 32) return err(message, 'Un pseudo fait 32 caractères maximum.');
+  if (!t.member.manageable) return err(message, 'Je ne peux pas changer le pseudo de ce membre.');
+  const old = t.member.displayName;
+  const value = newNick.toLowerCase() === 'reset' ? null : newNick;
+  await t.member.setNickname(value, auditReason(message, 'nick'));
+  await say(message, `✏️ Pseudo de **${t.user.username}** : \`${old}\` → \`${value ?? t.user.username}\``);
+  await logAction(message, '✏️ Nick', `<@${t.user.id}> : \`${old}\` → \`${value ?? 'reset'}\``);
+};
+
+commands.history = async (ctx) => {
+  const { message, args } = ctx;
+  if (!args[0]) return usage(message, 'history @user');
+  const user = await resolveUser(message, args[0]);
+  if (!user) return err(message, 'Utilisateur introuvable.');
+  const all = casesOf(message.guild.id, user.id);
+  const count = (type) => all.filter((c) => c.type === type).length;
+  const embed = new EmbedBuilder()
+    .setColor(0x5865f2)
+    .setTitle(`📜 Historique de ${user.username} (${all.length} case${all.length > 1 ? 's' : ''})`)
+    .setDescription(all.length ? lines(all.slice(-15).reverse()) : 'Aucune sanction.')
+    .setFooter({
+      text: `Warns : ${count('warn')} • Mutes : ${count('mute')} • Kicks : ${count('kick')} • Bans : ${count('ban')}`,
+    });
+  await message.channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
+};
+
+commands.case = async ({ message, args }) => {
+  const id = parseInt((args[0] || '').replace('#', ''), 10);
+  if (!Number.isInteger(id)) return usage(message, 'case caseID');
+  const c = db.cases.find((x) => x.id === id && x.guildId === message.guild.id);
+  if (!c) return err(message, `Case #${id} introuvable.`);
+  const user = await message.client.users.fetch(c.userId).catch(() => null);
+  await message.channel.send({ embeds: [caseEmbed(c, user)], allowedMentions: { parse: [] } });
+};
+
+/* ───────────────────────────── ENTRÉE ───────────────────────────── */
+
+/**
+ * À appeler au début de ton événement messageCreate.
+ * Renvoie true si le message était une commande de modération (déjà traitée).
+ */
+async function handleModeration(message) {
+  if (!message.guild || message.author.bot) return false;
+  const prefix = getPrefix();
+  if (!message.content.startsWith(prefix)) return false;
+
+  const args = message.content.slice(prefix.length).trim().split(/\s+/);
+  const name = (args.shift() || '').toLowerCase();
+  const run = commands[name];
+  if (!run) return false; // pas une commande de modération → tes autres commandes prennent le relais
+
+  const member = message.member ?? (await message.guild.members.fetch(message.author.id).catch(() => null));
+  const level = getLevel(member);
+  if (level === 0) {
+    await err(message, "Tu n'as pas la permission d'utiliser les commandes de modération.");
+    return true;
+  }
+  const required = MIN_LEVEL[name] ?? 1;
+  if (level < required) {
+    await err(message, `Cette commande nécessite le rôle **${LEVEL_NAMES[required]}** ou plus.`);
+    return true;
+  }
+
+  try {
+    await run({ message, args, level });
+  } catch (e) {
+    console.error(`[moderation] ${prefix}${name} :`, e);
+    const text = e.code === 50013 ? 'Il me manque des permissions pour faire ça (vérifie mes permissions et la position de mon rôle).' : `Erreur : ${e.message}`;
+    await err(message, text).catch(() => {});
+  }
   return true;
 }
 
-async function reply(message, content) {
-  return message.reply({ content, allowedMentions: { repliedUser: false, parse: [] } });
-}
-
-client.once("ready", () => {
-  console.log(`Bot online as ${client.user.tag}`);
-  console.log(`Prefix: ${PREFIX}`);
-  console.log("Moderation limits use a rolling 24-hour window.");
-});
-
-client.on("messageCreate", async message => {
-  if (!message.guild || message.author.bot || !message.content.startsWith(PREFIX)) return;
-
-  const input = message.content.slice(PREFIX.length).trim();
-  if (!input) return;
-  const parts = input.match(/"[^"]+"|\S+/g) || [];
-  const command = (parts.shift() || "").toLowerCase();
-  const args = parts.map(part => part.replace(/^"|"$/g, ""));
-  const reason = args.slice(1).join(" ") || "No reason provided.";
-
-  if (command === "help") {
-    return reply(message,
-      `**Moderation Commands**\n` +
-      `\`${PREFIX}warn @user [reason]\` \`${PREFIX}warnings @user\`\n` +
-      `\`${PREFIX}kick @user [reason]\` \`${PREFIX}ban @user [reason]\`\n` +
-      `\`${PREFIX}mute @user [10m|2h|1d] [reason]\` \`${PREFIX}unmute @user\`\n` +
-      `\`${PREFIX}unban userID [reason]\` \`${PREFIX}clear amount\`\n` +
-      `\`${PREFIX}purge @user amount\` \`${PREFIX}lock\` \`${PREFIX}unlock\`\n` +
-      `\`${PREFIX}slowmode seconds\` \`${PREFIX}nick @user new name\`\n` +
-      `\`${PREFIX}history @user\` \`${PREFIX}case caseID\`\n` +
-      `Only configured staff roles can use moderation commands.`
-    );
-  }
-
-  if (command === "userinfo") {
-    const target = await getTarget(message, args);
-    if (!target) return reply(message, "User not found.");
-    return reply(message,
-      `**User Information**\nUsername: ${target.user.tag}\nID: ${target.id}\nJoined: ${target.joinedAt?.toISOString() || "Unknown"}`
-    );
-  }
-
-  const role = getStaffRole(message.member);
-  if (!role || role === "trialModerator") {
-    return reply(message, "You do not have permission to use moderation commands.");
-  }
-
-  const supported = [
-    "warn", "warnings", "kick", "ban", "mute", "unmute", "unban",
-    "clear", "purge", "lock", "unlock", "slowmode", "nick", "history", "case",
-  ];
-  if (!supported.includes(command)) return;
-
-  const readOnlyCommands = ["warnings", "history", "case"];
-  if (!readOnlyCommands.includes(command)) {
-    const limitCheck = checkAndRecordLimit(message, role, command);
-    if (!limitCheck.allowed) {
-      return reply(message,
-        `Daily limit reached for \`${command}\`. Limit: ${limitCheck.limit} per 24 hours. Try again in approximately ${formatRemaining(limitCheck.remaining)}.`
-      );
-    }
-  }
-
-  try {
-    if (["warn", "kick", "ban", "mute", "unmute", "nick", "warnings", "history"].includes(command)) {
-      const target = await getTarget(message, args);
-      if (!target) return reply(message, "Please provide a valid member mention or user ID.");
-      if (!["warnings", "history"].includes(command) && !canModerate(message, target)) {
-        return reply(message, "You cannot moderate this member because of role hierarchy restrictions.");
-      }
-
-      if (command === "warn") {
-        const entry = createCase(message.guild.id, "WARN", message.author, target.user, reason);
-        await reply(message, `Warning issued. Case #${entry.id}.`);
-        await sendLog(message.guild, "Member Warned",
-          `Member: ${target.user.tag} (${target.id})\nModerator: ${message.author.tag}\nReason: ${reason}\nCase: #${entry.id}`);
-      }
-
-      if (command === "warnings") {
-        const list = store.warnings[`${message.guild.id}:${target.id}`] || [];
-        return reply(message, list.length
-          ? `Warnings for ${target.user.tag}: ${list.map(w => `#${w.id} (${new Date(w.timestamp).toISOString()})`).join(", ")}`
-          : "This member has no recorded warnings.");
-      }
-
-      if (command === "kick") {
-        const entry = createCase(message.guild.id, "KICK", message.author, target.user, reason);
-        await target.kick(reason);
-        await reply(message, `Member kicked. Case #${entry.id}.`);
-        await sendLog(message.guild, "Member Kicked",
-          `Member: ${target.user.tag} (${target.id})\nModerator: ${message.author.tag}\nReason: ${reason}\nCase: #${entry.id}`);
-      }
-
-      if (command === "ban") {
-        if (!message.member.permissions.has(PermissionsBitField.Flags.BanMembers)) {
-          return reply(message, "The bot command caller is missing the Discord Ban Members permission.");
-        }
-        const entry = createCase(message.guild.id, "BAN", message.author, target.user, reason);
-        await target.ban({ reason });
-        await reply(message, `Member banned. Case #${entry.id}.`);
-        await sendLog(message.guild, "Member Banned",
-          `Member: ${target.user.tag} (${target.id})\nModerator: ${message.author.tag}\nReason: ${reason}\nCase: #${entry.id}`);
-      }
-
-      if (command === "mute") {
-        const duration = parseDuration(args[1]);
-        if (!duration) return reply(message, "Provide a valid duration, for example: 30m, 2h, or 1d. Maximum: 28d.");
-        if (!target.moderatable) return reply(message, "I cannot timeout this member. Check the bot role hierarchy.");
-        const muteReason = args.slice(2).join(" ") || "No reason provided.";
-        const entry = createCase(message.guild.id, "MUTE", message.author, target.user, muteReason, args[1]);
-        await target.timeout(duration, muteReason);
-        await reply(message, `Member timed out for ${args[1]}. Case #${entry.id}.`);
-        await sendLog(message.guild, "Member Timed Out",
-          `Member: ${target.user.tag} (${target.id})\nModerator: ${message.author.tag}\nDuration: ${args[1]}\nReason: ${muteReason}\nCase: #${entry.id}`);
-      }
-
-      if (command === "unmute") {
-        await target.timeout(null, "Timeout removed by staff.");
-        const entry = createCase(message.guild.id, "UNMUTE", message.author, target.user, "Timeout removed.");
-        await reply(message, `Timeout removed. Case #${entry.id}.`);
-        await sendLog(message.guild, "Timeout Removed",
-          `Member: ${target.user.tag} (${target.id})\nModerator: ${message.author.tag}\nCase: #${entry.id}`);
-      }
-
-      if (command === "nick") {
-        const nickname = args.slice(1).join(" ");
-        if (!nickname) return reply(message, "Provide a nickname.");
-        await target.setNickname(nickname, `Changed by ${message.author.tag}`);
-        const entry = createCase(message.guild.id, "NICK", message.author, target.user, `Nickname changed to: ${nickname}`);
-        await reply(message, `Nickname updated. Case #${entry.id}.`);
-        await sendLog(message.guild, "Nickname Updated",
-          `Member: ${target.user.tag} (${target.id})\nModerator: ${message.author.tag}\nNew nickname: ${nickname}\nCase: #${entry.id}`);
-      }
-
-      if (command === "history") {
-        const entries = store.cases.filter(c => c.guildId === message.guild.id && c.targetId === target.id).slice(-10);
-        return reply(message, entries.length
-          ? `Recent cases for ${target.user.tag}:\n${entries.map(c => `#${c.id} ${c.type}: ${c.reason}`).join("\n")}`
-          : "No moderation history found.");
-      }
-    }
-
-    if (command === "unban") {
-      const userId = args[0];
-      if (!/^\d{17,20}$/.test(userId || "")) return reply(message, "Provide a valid user ID.");
-      await message.guild.members.unban(userId, reason);
-      const entry = createCase(message.guild.id, "UNBAN", message.author, userId, reason);
-      await reply(message, `User unbanned. Case #${entry.id}.`);
-      await sendLog(message.guild, "User Unbanned",
-        `User ID: ${userId}\nModerator: ${message.author.tag}\nReason: ${reason}\nCase: #${entry.id}`);
-    }
-
-    if (command === "clear") {
-      const amount = Number(args[0]);
-      if (!Number.isInteger(amount) || amount < 1 || amount > 100) {
-        return reply(message, "Provide an amount between 1 and 100.");
-      }
-      const deleted = await message.channel.bulkDelete(amount, true);
-      const entry = createCase(message.guild.id, "CLEAR", message.author, message.author, `Deleted ${deleted.size} messages.`);
-      const confirmation = await message.channel.send(`Deleted ${deleted.size} messages. Case #${entry.id}.`);
-      setTimeout(() => confirmation.delete().catch(() => {}), 5000);
-      await sendLog(message.guild, "Messages Cleared",
-        `Channel: ${message.channel}\nModerator: ${message.author.tag}\nDeleted: ${deleted.size}\nCase: #${entry.id}`);
-    }
-
-    if (command === "purge") {
-      const target = await getTarget(message, args);
-      const amount = Number(args[1]);
-      if (!target || !Number.isInteger(amount) || amount < 1 || amount > 100) {
-        return reply(message, "Usage: ?purge @user amount (1-100).");
-      }
-      const messages = await message.channel.messages.fetch({ limit: 100 });
-      const selected = messages.filter(m => m.author.id === target.id).first(amount);
-      if (!selected.length) return reply(message, "No recent messages from that member were found.");
-      await message.channel.bulkDelete(selected, true);
-      const entry = createCase(message.guild.id, "PURGE", message.author, target.user, `Deleted ${selected.length} messages.`);
-      await reply(message, `Deleted ${selected.length} messages from ${target.user.tag}. Case #${entry.id}.`);
-      await sendLog(message.guild, "Member Messages Purged",
-        `Member: ${target.user.tag} (${target.id})\nModerator: ${message.author.tag}\nDeleted: ${selected.length}\nCase: #${entry.id}`);
-    }
-
-    if (command === "lock" || command === "unlock") {
-      const locked = command === "lock";
-      await message.channel.permissionOverwrites.edit(message.guild.roles.everyone, {
-        SendMessages: locked ? false : null,
-      });
-      const entry = createCase(message.guild.id, command.toUpperCase(), message.author, message.author, `Channel ${locked ? "locked" : "unlocked"}.`);
-      await reply(message, `Channel ${locked ? "locked" : "unlocked"}. Case #${entry.id}.`);
-      await sendLog(message.guild, `Channel ${locked ? "Locked" : "Unlocked"}`,
-        `Channel: ${message.channel}\nModerator: ${message.author.tag}\nCase: #${entry.id}`);
-    }
-
-    if (command === "slowmode") {
-      const seconds = Number(args[0]);
-      if (!Number.isInteger(seconds) || seconds < 0 || seconds > 21600) {
-        return reply(message, "Provide a value between 0 and 21600 seconds.");
-      }
-      await message.channel.setRateLimitPerUser(seconds);
-      const entry = createCase(message.guild.id, "SLOWMODE", message.author, message.author, `Slowmode set to ${seconds} seconds.`);
-      await reply(message, `Slowmode set to ${seconds} seconds. Case #${entry.id}.`);
-      await sendLog(message.guild, "Slowmode Updated",
-        `Channel: ${message.channel}\nModerator: ${message.author.tag}\nSeconds: ${seconds}\nCase: #${entry.id}`);
-    }
-
-    if (command === "case") {
-      const id = Number(args[0]);
-      const entry = store.cases.find(c => c.guildId === message.guild.id && c.id === id);
-      if (!entry) return reply(message, "Case not found.");
-      return reply(message,
-        `**Case #${entry.id}**\nType: ${entry.type}\nTarget ID: ${entry.targetId}\nModerator ID: ${entry.moderatorId}\nReason: ${entry.reason}\nDate: ${new Date(entry.timestamp).toISOString()}`
-      );
-    }
-  } catch (error) {
-    console.error(`Command error (${command}):`, error);
-    await reply(message, "The command failed. Check the bot permissions, role hierarchy, and command arguments.");
-  }
-});
-
-if (!TOKEN) {
-  console.error("Missing DISCORD_TOKEN environment variable.");
-  process.exit(1);
-}
-
-loadStore();
-client.login(TOKEN);
+module.exports = { handleModeration };
