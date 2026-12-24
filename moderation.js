@@ -28,6 +28,10 @@ const DEFAULT_MUTE_MS = 60 * 60 * 1000; // default mute duration when none is gi
 const MAX_MUTE_MS = 28 * 24 * 60 * 60 * 1000; // Discord limit: 28 days
 const DATA_FILE = path.join(process.env.DATA_DIR || __dirname, 'moderation-data.json');
 
+// IDs of users who can never be sanctioned (warn/mute/kick/ban/nick), no
+// matter the staff level of whoever runs the command.
+const IMMUNE_USER_IDS = ['1356027898372559079'];
+
 // Level of each staff role (higher number = more powerful)
 const LEVEL_NAMES = { 1: 'Trial Moderator', 2: 'Moderator', 3: 'Senior Moderator', 4: 'Supervisor', 5: 'Owner' };
 
@@ -137,6 +141,10 @@ async function getTarget({ message, level }, token, { needMember = true, hierarc
   const user = await resolveUser(message, token);
   if (!user) {
     await err(message, 'User not found. Mention them or give their ID.');
+    return null;
+  }
+  if (IMMUNE_USER_IDS.includes(user.id)) {
+    await err(message, 'This member is protected and cannot be sanctioned.');
     return null;
   }
   if (hierarchy) {
