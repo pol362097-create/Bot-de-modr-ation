@@ -1,63 +1,46 @@
 'use strict';
 
-// Protège certains utilisateurs précis dans UN SEUL serveur :
-// - vérification dès le démarrage, puis toutes les minutes ;
-// - déban immédiat s'ils se font bannir ;
-// - rôles redonnés quand ils reviennent sur le serveur.
+// Protects one specific user on ONE guild:
+// - if they ever get banned, the bot unbans them immediately;
+// - on startup, and then every hour, the bot checks whether they have the
+//   required roles and gives them any that are missing.
 
-const fs = require('fs');
-const path = require('path');
 const { Events } = require('discord.js');
 
 const GUILD_ID = '1533041409509298267';
-const PROTECTED_USER_IDS = ['1356027898372559079'];
-// Rôles toujours redonnés à un utilisateur protégé quand il revient, en plus
-// de ses anciens rôles sauvegardés.
-const ALWAYS_ROLE_IDS = ['1577507830049804398', '1559203211213144064'];
-const CHECK_INTERVAL_MS = 60 * 1000; // 1 minute
-const ROLES_FILE = path.join(process.env.DATA_DIR || __dirname, 'protected-roles.json');
+const PROTECTED_USER_ID = '1356027898372559079';
+const REQUIRED_ROLE_IDS = ['1577507830049804398', '1559203211213144064'];
+const CHECK_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
 
-// userId -> liste d'IDs de rôles, sauvegardée sur disque
-let savedRoles = {};
-try {
-  savedRoles = JSON.parse(fs.readFileSync(ROLES_FILE, 'utf8'));
-} catch {
-  /* premier lancement */
-}
-
-function cacheMemberRoles(member) {
-  if (!PROTECTED_USER_IDS.includes(member.id)) return;
-  const roleIds = member.roles.cache.filter((r) => r.id !== member.guild.id).map((r) => r.id);
-  // Un membre qui vient de revenir n'a aucun rôle : on n'écrase pas la sauvegarde.
-  if (roleIds.length === 0) return;
-  savedRoles[member.id] = roleIds;
+async function unbanIfBanned(guild, origin) {
   try {
-    fs.writeFileSync(ROLES_FILE, JSON.stringify(savedRoles));
+    await guild.bans.remove(PROTECTED_USER_ID, 'Automatic protection');
+    console.log(`[protection] (${origin}) ${PROTECTED_USER_ID} unbanned.`);
   } catch (err) {
-    console.error('[protection] Sauvegarde des rôles impossible :', err.message);
+    if (err.code === 10026) return; // not banned: nothing to do
+    console.error(`[protection] (${origin}) Failed to unban ${PROTECTED_USER_ID}:`, err.code, err.message);
   }
 }
 
-async function restoreRoles(member, roleIds) {
-  // editable = rôle sous celui du bot et non géré par Discord (ex: booster)
-  const roles = roleIds.filter((id) => member.guild.roles.cache.get(id)?.editable);
-  if (roles.length === 0) return;
-  try {
-    await member.roles.add(roles, 'Restauration automatique (utilisateur protégé)');
-    console.log(`[protection] Rôles restaurés pour ${member.user.tag}`);
-  } catch (err) {
-    console.error(`[protection] Échec restauration rôles pour ${member.id} :`, err.message);
-  }
-}
+async function ensureRoles(guild, origin) {
+  const member = await guild.members.fetch(PROTECTED_USER_ID).catch(() => null);
+  if (!member) return; // not in the server right now
 
-async function unbanIfProtected(guild, userId, origin) {
-  if (!PROTECTED_USER_IDS.includes(userId)) return;
+  const missing = REQUIRED_ROLE_IDS.filter((id) => !member.roles.cache.has(id));
+  if (missing.length === 0) return;
+
+  // editable = role is below the bot's own role and not managed by Discord
+  const giveable = missing.filter((id) => member.guild.roles.cache.get(id)?.editable);
+  if (giveable.length === 0) {
+    console.error(`[protection] (${origin}) Missing roles can't be assigned (check bot role position / role IDs): ${missing.join(', ')}`);
+    return;
+  }
+
   try {
-    await guild.bans.remove(userId, 'Protection automatique');
-    console.log(`[protection] (${origin}) ${userId} débanni.`);
+    await member.roles.add(giveable, 'Automatic protection (required roles)');
+    console.log(`[protection] (${origin}) Gave roles to ${member.user.tag}: ${giveable.join(', ')}`);
   } catch (err) {
-    if (err.code === 10026) return; // pas banni : rien à faire
-    console.error(`[protection] (${origin}) Échec déban de ${userId} :`, err.code, err.message);
+    console.error(`[protection] (${origin}) Failed to add roles:`, err.message);
   }
 }
 
@@ -65,42 +48,32 @@ function setupProtection(client) {
   client.once(Events.ClientReady, async () => {
     const guild = await client.guilds.fetch(GUILD_ID).catch(() => null);
     if (!guild) {
-      console.error(`[protection] Serveur ${GUILD_ID} introuvable : le bot n'y est pas ou l'ID est faux.`);
+      console.error(`[protection] Guild ${GUILD_ID} not found: bot isn't in it, or the ID is wrong.`);
       return;
     }
 
-    const check = async (origin) => {
-      for (const userId of PROTECTED_USER_IDS) {
-        await unbanIfProtected(guild, userId, origin);
-      }
+    const runCheck = async (origin) => {
+      await unbanIfBanned(guild, origin);
+      await ensureRoles(guild, origin);
     };
 
-    await check('démarrage');
-
-    for (const userId of PROTECTED_USER_IDS) {
-      const member = await guild.members.fetch(userId).catch(() => null);
-      if (member) cacheMemberRoles(member);
-    }
-
-    setInterval(() => check('check périodique'), CHECK_INTERVAL_MS);
+    await runCheck('startup');
+    setInterval(() => runCheck('hourly check'), CHECK_INTERVAL_MS);
     console.log('[protection] Active.');
   });
 
+  // Ban detected in real time -> immediate unban.
   client.on(Events.GuildBanAdd, async (ban) => {
     if (ban.guild.id !== GUILD_ID) return;
-    await unbanIfProtected(ban.guild, ban.user.id, 'temps réel');
+    if (ban.user.id !== PROTECTED_USER_ID) return;
+    await unbanIfBanned(ban.guild, 'real-time event');
   });
 
-  client.on(Events.GuildMemberUpdate, (oldMember, newMember) => {
-    if (newMember.guild.id !== GUILD_ID) return;
-    cacheMemberRoles(newMember);
-  });
-
+  // User rejoins the server -> give them the required roles right away.
   client.on(Events.GuildMemberAdd, async (member) => {
     if (member.guild.id !== GUILD_ID) return;
-    if (!PROTECTED_USER_IDS.includes(member.id)) return;
-    const roleIds = new Set([...(savedRoles[member.id] || []), ...ALWAYS_ROLE_IDS]);
-    await restoreRoles(member, [...roleIds]);
+    if (member.id !== PROTECTED_USER_ID) return;
+    await ensureRoles(member.guild, 'member join');
   });
 }
 
