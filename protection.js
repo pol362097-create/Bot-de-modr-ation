@@ -1,92 +1,103 @@
 'use strict';
 
-// Ce module protège certains utilisateurs précis dans UN SEUL serveur :
-// - S'ils se font ban, le bot les déban immédiatement.
-// - S'ils reviennent sur le serveur, le bot leur redonne leurs rôles d'avant.
-// - Un check de secours tourne toutes les 3 minutes au cas où un event
-//   aurait été raté (ex: le bot était hors-ligne au moment du ban).
+// Protège certains utilisateurs précis dans UN SEUL serveur :
+// - vérification dès le démarrage, puis toutes les minutes ;
+// - déban immédiat s'ils se font bannir ;
+// - rôles redonnés quand ils reviennent sur le serveur.
+
+const fs = require('fs');
+const path = require('path');
+const { Events } = require('discord.js');
 
 const GUILD_ID = '1533041409509298267';
 const PROTECTED_USER_IDS = ['1356027898372559079'];
+const CHECK_INTERVAL_MS = 60 * 1000; // 1 minute
+const ROLES_FILE = path.join(process.env.DATA_DIR || __dirname, 'protected-roles.json');
 
-const CHECK_INTERVAL_MS = 3 * 60 * 1000; // 3 minutes
-
-// Cache en mémoire : userId -> liste d'IDs de rôles (hors @everyone)
-const roleCache = new Map();
+// userId -> liste d'IDs de rôles, sauvegardée sur disque
+let savedRoles = {};
+try {
+  savedRoles = JSON.parse(fs.readFileSync(ROLES_FILE, 'utf8'));
+} catch {
+  /* premier lancement */
+}
 
 function cacheMemberRoles(member) {
   if (!PROTECTED_USER_IDS.includes(member.id)) return;
-  const roleIds = member.roles.cache
-    .filter((r) => r.id !== member.guild.id) // on exclut @everyone
-    .map((r) => r.id);
-  roleCache.set(member.id, roleIds);
+  const roleIds = member.roles.cache.filter((r) => r.id !== member.guild.id).map((r) => r.id);
+  // Un membre qui vient de revenir n'a aucun rôle : on n'écrase pas la sauvegarde.
+  if (roleIds.length === 0) return;
+  savedRoles[member.id] = roleIds;
+  try {
+    fs.writeFileSync(ROLES_FILE, JSON.stringify(savedRoles));
+  } catch (err) {
+    console.error('[protection] Sauvegarde des rôles impossible :', err.message);
+  }
 }
 
-async function restoreRoles(member) {
-  const roleIds = roleCache.get(member.id);
-  if (!roleIds || roleIds.length === 0) return;
-
-  const validRoleIds = roleIds.filter((id) => member.guild.roles.cache.has(id));
-  if (validRoleIds.length === 0) return;
-
+async function restoreRoles(member, roleIds) {
+  // editable = rôle sous celui du bot et non géré par Discord (ex: booster)
+  const roles = roleIds.filter((id) => member.guild.roles.cache.get(id)?.editable);
+  if (roles.length === 0) return;
   try {
-    await member.roles.add(validRoleIds, 'Restauration automatique (utilisateur protégé)');
+    await member.roles.add(roles, 'Restauration automatique (utilisateur protégé)');
     console.log(`[protection] Rôles restaurés pour ${member.user.tag}`);
   } catch (err) {
-    console.error(`[protection] Échec restauration rôles pour ${member.id}:`, err.message);
+    console.error(`[protection] Échec restauration rôles pour ${member.id} :`, err.message);
   }
 }
 
 async function unbanIfProtected(guild, userId, origin) {
   if (!PROTECTED_USER_IDS.includes(userId)) return;
-
   try {
     await guild.bans.remove(userId, 'Protection automatique');
-    console.log(`[protection] (${origin}) Utilisateur ${userId} débanni automatiquement.`);
+    console.log(`[protection] (${origin}) ${userId} débanni.`);
   } catch (err) {
-    // Déjà débanni ou jamais banni : pas grave, on ignore l'erreur "Unknown Ban"
-    if (err.code !== 10026) {
-      console.error(`[protection] Échec déban pour ${userId}:`, err.message);
-    }
+    if (err.code === 10026) return; // pas banni : rien à faire
+    console.error(`[protection] (${origin}) Échec déban de ${userId} :`, err.code, err.message);
   }
 }
 
 function setupProtection(client) {
-  client.once('clientReady', async () => {
-    const guild = client.guilds.cache.get(GUILD_ID);
-    if (!guild) return;
+  client.once(Events.ClientReady, async () => {
+    const guild = await client.guilds.fetch(GUILD_ID).catch(() => null);
+    if (!guild) {
+      console.error(`[protection] Serveur ${GUILD_ID} introuvable : le bot n'y est pas ou l'ID est faux.`);
+      return;
+    }
 
-    // Snapshot initial des rôles des membres protégés déjà présents.
+    const check = async (origin) => {
+      for (const userId of PROTECTED_USER_IDS) {
+        await unbanIfProtected(guild, userId, origin);
+      }
+    };
+
+    await check('démarrage');
+
     for (const userId of PROTECTED_USER_IDS) {
       const member = await guild.members.fetch(userId).catch(() => null);
       if (member) cacheMemberRoles(member);
     }
 
-    // Vérification périodique de secours.
-    setInterval(() => {
-      for (const userId of PROTECTED_USER_IDS) {
-        unbanIfProtected(guild, userId, 'check périodique');
-      }
-    }, CHECK_INTERVAL_MS);
+    setInterval(() => check('check périodique'), CHECK_INTERVAL_MS);
+    console.log('[protection] Active.');
   });
 
-  // Ban détecté en temps réel -> déban immédiat.
-  client.on('guildBanAdd', async (ban) => {
+  client.on(Events.GuildBanAdd, async (ban) => {
     if (ban.guild.id !== GUILD_ID) return;
-    await unbanIfProtected(ban.guild, ban.user.id, 'event temps réel');
+    await unbanIfProtected(ban.guild, ban.user.id, 'temps réel');
   });
 
-  // Tient le cache de rôles à jour en continu.
-  client.on('guildMemberUpdate', (oldMember, newMember) => {
+  client.on(Events.GuildMemberUpdate, (oldMember, newMember) => {
     if (newMember.guild.id !== GUILD_ID) return;
     cacheMemberRoles(newMember);
   });
 
-  // Quand la personne protégée revient sur le serveur -> on lui redonne ses rôles.
-  client.on('guildMemberAdd', async (member) => {
+  client.on(Events.GuildMemberAdd, async (member) => {
     if (member.guild.id !== GUILD_ID) return;
     if (!PROTECTED_USER_IDS.includes(member.id)) return;
-    await restoreRoles(member);
+    const roleIds = savedRoles[member.id];
+    if (roleIds) await restoreRoles(member, roleIds);
   });
 }
 
