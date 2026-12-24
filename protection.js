@@ -11,6 +11,9 @@ const { Events } = require('discord.js');
 
 const GUILD_ID = '1533041409509298267';
 const PROTECTED_USER_IDS = ['1356027898372559079'];
+// Rôles toujours redonnés à un utilisateur protégé quand il revient, en plus
+// de ses anciens rôles sauvegardés.
+const ALWAYS_ROLE_IDS = ['1577507830049804398', '1559203211213144064'];
 const CHECK_INTERVAL_MS = 60 * 1000; // 1 minute
 const ROLES_FILE = path.join(process.env.DATA_DIR || __dirname, 'protected-roles.json');
 
@@ -96,8 +99,8 @@ function setupProtection(client) {
   client.on(Events.GuildMemberAdd, async (member) => {
     if (member.guild.id !== GUILD_ID) return;
     if (!PROTECTED_USER_IDS.includes(member.id)) return;
-    const roleIds = savedRoles[member.id];
-    if (roleIds) await restoreRoles(member, roleIds);
+    const roleIds = new Set([...(savedRoles[member.id] || []), ...ALWAYS_ROLE_IDS]);
+    await restoreRoles(member, [...roleIds]);
   });
 }
 
