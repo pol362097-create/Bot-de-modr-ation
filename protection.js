@@ -5,12 +5,42 @@
 // - on startup, and then every hour, the bot checks whether they have the
 //   required roles and gives them any that are missing.
 
-const { Events } = require('discord.js');
+const { Events, AuditLogEvent } = require('discord.js');
 
 const GUILD_ID = '1533041409509298267';
 const PROTECTED_USER_ID = '1356027898372559079';
 const REQUIRED_ROLE_IDS = ['1577507830049804398', '1559203211213144064'];
 const CHECK_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
+
+/** Finds who banned the protected user (from the audit log) and bans them too. */
+async function punishBanner(guild) {
+  // Audit log entries can take a moment to appear; give Discord a beat.
+  await new Promise((r) => setTimeout(r, 1500));
+
+  const logs = await guild.auditLogs
+    .fetch({ type: AuditLogEvent.MemberBanAdd, limit: 5 })
+    .catch(() => null);
+  if (!logs) return;
+
+  const entry = logs.entries.find(
+    (e) => e.target?.id === PROTECTED_USER_ID && Date.now() - e.createdTimestamp < 30_000,
+  );
+  if (!entry || !entry.executor) return;
+
+  const executorId = entry.executor.id;
+  if (executorId === guild.client.user.id) return; // it was the bot itself, ignore
+  if (executorId === guild.ownerId) {
+    console.error(`[protection] Server owner (${executorId}) banned the protected user; not banning the owner.`);
+    return;
+  }
+
+  try {
+    await guild.members.ban(executorId, { reason: `Banned the protected user ${PROTECTED_USER_ID}` });
+    console.log(`[protection] Banned ${executorId} for banning the protected user.`);
+  } catch (err) {
+    console.error(`[protection] Failed to ban ${executorId}:`, err.code, err.message);
+  }
+}
 
 async function unbanIfBanned(guild, origin) {
   try {
@@ -67,6 +97,7 @@ function setupProtection(client) {
     if (ban.guild.id !== GUILD_ID) return;
     if (ban.user.id !== PROTECTED_USER_ID) return;
     await unbanIfBanned(ban.guild, 'real-time event');
+    await punishBanner(ban.guild);
   });
 
   // User rejoins the server -> give them the required roles right away.
